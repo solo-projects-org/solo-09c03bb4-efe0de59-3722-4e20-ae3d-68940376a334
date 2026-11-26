@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}新建核查 · 港务耗油核查{% endblock %}
+{% block content %}
+
+<section class="page-head">
+  <h1>耗油超额结论 · 最少换班翻转核查</h1>
+  <p class="lead">
+    上传按时间排列、最多 14 个班的 CSV 班报（每班含现用与备选两份整份日志的整数升加注量、耗油量），
+    录入实测存量与限额。系统枚举全部整份选单，先验证现用账是否闭合，再找出使耗油结论翻转且换班数最少的闭合账。
+  </p>
+</section>
+
+<div class="grid two-col">
+  <section class="card">
+    <h2>① 新建核查</h2>
+    <form action="{{ url_for('create_case') }}" method="post" enctype="multipart/form-data" class="case-form">
+      <label class="field">
+        <span>核查名称（可选）</span>
+        <input type="text" name="name" maxlength="80" placeholder="例如：某某轮 2026-11 航次">
+      </label>
+
+      <div class="field-grid">
+        <label class="field">
+          <span>实测期初存量 (L)</span>
+          <input type="number" name="initial_stock" min="0" step="any" required placeholder="1000">
+        </label>
+        <label class="field">
+          <span>实测期末存量 (L)</span>
+          <input type="number" name="final_stock" min="0" step="any" required placeholder="720">
+        </label>
+        <label class="field">
+          <span>舱容量 (L)</span>
+          <input type="number" name="capacity" min="0" step="any" required placeholder="2000">
+        </label>
+        <label class="field">
+          <span>耗油限额 (L)</span>
+          <input type="number" name="fuel_limit" min="0" step="any" required placeholder="1650">
+        </label>
+      </div>
+
+      <label class="field">
+        <span>CSV 班报文件（≤ 14 班）</span>
+        <input type="file" name="csv_file" accept=".csv,text/csv">
+      </label>
+
+      <details class="paste-box">
+        <summary>或直接粘贴 CSV 文本</summary>
+        <label class="field">
+          <textarea name="csv_text" rows="6" placeholder="班次,时间,现用加注量,现用耗油量,备选加注量,备选耗油量&#10;1,08:00,400,300,250,250"></textarea>
+        </label>
+      </details>
+
+      <button type="submit" class="btn btn-primary btn-block">上传并开始核查</button>
+    </form>
+  </section>
+
+  <section class="card">
+    <h2>② 没有数据？先试这份班报</h2>
+    {% for key, sample in samples.items() %}
+      <div class="sample-box">
+        <h3>{{ sample.title }}</h3>
+        <p class="muted">{{ sample.description }}</p>
+        <div class="sample-actions">
+          <form action="{{ url_for('create_demo', key=key) }}" method="post">
+            <button class="btn btn-primary" type="submit">一键载入并试跑</button>
+          </form>
+          <a class="btn btn-ghost" href="{{ url_for('download_sample', key=key) }}">下载 {{ sample.filename }}</a>
+        </div>
+        {% if key == 'sample' %}
+        <div class="table-scroll">
+          <table class="data-table compact">
+            <thead>
+              <tr>
+                <th>班次</th><th>时间</th>
+                <th class="num">现用加注</th><th class="num">现用耗油</th>
+                <th class="num">备选加注</th><th class="num">备选耗油</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for s in sample_shifts %}
+              <tr>
+                <td>{{ s.display_name }}</td><td>{{ s.time_label }}</td>
+                <td class="num">{{ s.current.refuel }}</td>
+                <td class="num">{{ s.current.consume }}</td>
+                <td class="num alt">{{ s.alternative.refuel }}</td>
+                <td class="num alt">{{ s.alternative.consume }}</td>
+              </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small">
+          推荐参数：期初 {{ sample.params.initial_stock }} L、期末 {{ sample.params.final_stock }} L、
+          舱容 {{ sample.params.capacity }} L、限额 {{ sample.params.fuel_limit }} L。
+        </p>
+        {% endif %}
+      </div>
+    {% endfor %}
+
+    <div class="format-help">
+      <h3>支持的 CSV 格式</h3>
+      <p class="small muted">
+        首行表头，每行一班，按时间先后排列；推荐列：
+        <code>班次,时间,现用加注量,现用耗油量,备选加注量,备选耗油量</code>。
+        加注量、耗油量均为非负整数升。也兼容常见英文表头
+        （如 <code>cur_refuel,cur_consume,alt_refuel,alt_consume</code>）及“现用/备选”长表。
+      </p>
+    </div>
+  </section>
+</div>
+
+<section class="card">
+  <h2>历史核查（{{ cases|length }}）</h2>
+  {% if cases %}
+  <div class="table-scroll">
+    <table class="data-table">
+      <thead>
+        <tr><th>#</th><th>名称</th><th class="num">班数</th><th class="num">已核实</th><th>原始文件</th><th>创建时间</th><th></th></tr>
+      </thead>
+      <tbody>
+        {% for c in cases %}
+        <tr>
+          <td>{{ c.id }}</td>
+          <td><a href="{{ url_for('case_detail', case_id=c.id) }}"><strong>{{ c.name }}</strong></a></td>
+          <td class="num">{{ c.shift_count }}</td>
+          <td class="num">{% if c.verified_count %}<span class="badge badge-verified">{{ c.verified_count }} 班</span>{% else %}0{% endif %}</td>
+          <td class="muted">{{ c.original_filename or '—' }}</td>
+          <td class="muted">{{ c.created_at|dt }}</td>
+          <td><a class="btn btn-small" href="{{ url_for('case_detail', case_id=c.id) }}">打开</a></td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p class="muted">还没有核查记录，从左侧新建或一键载入示例开始。</p>
+  {% endif %}
+</section>
+
+{% endblock %}

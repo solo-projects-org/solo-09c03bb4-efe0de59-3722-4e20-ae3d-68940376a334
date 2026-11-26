@@ -1,0 +1,257 @@
+{% extends "base.html" %}
+{% block title %}{{ case.name }} · 港务耗油核查{% endblock %}
+{% block content %}
+
+<section class="page-head detail-head">
+  <div>
+    <p class="breadcrumb"><a href="{{ url_for('index') }}">核查列表</a> / #{{ case.id }}</p>
+    <h1>{{ case.name }}</h1>
+    <p class="muted small">
+      {{ shift_views|length }} 个班 · 来源文件：{{ case.original_filename or '粘贴/API 数据' }} ·
+      创建于 {{ case.created_at|dt }}
+    </p>
+  </div>
+  <form action="{{ url_for('delete_case', case_id=case.id) }}" method="post"
+        onsubmit="return confirm('确定删除该核查及其班报、核实记录与方案？此操作不可恢复。');">
+    <button class="btn btn-danger-ghost" type="submit">删除本核查</button>
+  </form>
+</section>
+
+<section class="param-bar card">
+  <div class="param"><span class="param-label">实测期初存量</span><span class="param-value">{{ case.initial_stock|liters }} L</span></div>
+  <div class="param"><span class="param-label">实测期末存量</span><span class="param-value">{{ case.final_stock|liters }} L</span></div>
+  <div class="param"><span class="param-label">舱容量</span><span class="param-value">{{ case.capacity|liters }} L</span></div>
+  <div class="param"><span class="param-label">耗油限额</span><span class="param-value strong">{{ case.fuel_limit|liters }} L</span></div>
+  <div class="param"><span class="param-label">已核实班次</span><span class="param-value">
+    {% if verified %}{{ verified|length }} 班（{% for p in verified %}第 {{ p + 1 }} 班{% if not loop.last %}、{% endif %}{% endfor %}）{% else %}暂无{% endif %}
+  </span></div>
+</section>
+
+{# ---------------- 现用账闭合与基准结论 ---------------- #}
+<section class="card">
+  <h2>① 现用账闭合检查与基准结论</h2>
+  {% if baseline.closed %}
+    <div class="verdict verdict-ok">
+      <div class="verdict-title">现用账闭合 ✓</div>
+      <div class="verdict-body">
+        现用全部班报续算后期末存量为 <strong>{{ baseline.computed_final|liters }} L</strong>，
+        与实测期末一致，且各班末存量均在 0–{{ case.capacity|liters }} L 范围内。
+      </div>
+    </div>
+    <div class="verdict verdict-{{ 'danger' if baseline.conclusion == 'exceeds' else 'safe' }}">
+      <div class="verdict-title">
+        基准结论：{{ '耗油超额' if baseline.conclusion == 'exceeds' else '未超额' }}
+      </div>
+      <div class="verdict-body">
+        现用账总耗油 <strong class="big-num">{{ baseline.total_consume_display }}</strong> L，
+        限额 {{ case.fuel_limit|liters }} L。
+        {% if baseline.conclusion == 'exceeds' %}
+          超出限额 <strong>{{ baseline.excess_liters }}</strong> L（口径：总耗油 &gt; 限额）。
+        {% else %}
+          未超过限额（含恰好相等，口径：总耗油 ≤ 限额）。
+        {% endif %}
+      </div>
+    </div>
+  {% else %}
+    <div class="verdict verdict-blocked">
+      <div class="verdict-title">现用账不闭合 —— 按规则不作比较</div>
+      <div class="verdict-body">
+        {% if not baseline.final_matches %}
+          <p>期末对不上：现用账续算期末为
+            <strong class="big-num">{{ baseline.computed_final|liters }} L</strong>，
+            实测期末为 <strong>{{ baseline.expected_final|liters }} L</strong>，
+            相差 <strong>{{ baseline.final_diff_display }} L</strong>。</p>
+        {% endif %}
+        {% if baseline.violations %}
+          <p>存在 {{ baseline.violations|length }} 处班末存量越界：</p>
+          <ul class="violation-list">
+            {% for v in baseline.violations %}
+              <li class="bad">⚠ {{ v.message }}</li>
+            {% endfor %}
+          </ul>
+        {% endif %}
+        <p class="muted">现用账不可信，因此不给出“超额/未超额”结论，也不进行换班翻转搜索。请先核对 CSV 或录入参数。</p>
+      </div>
+    </div>
+  {% endif %}
+</section>
+
+{# ---------------- 班报与核实 ---------------- #}
+<section class="card" id="verifications">
+  <h2>② 班报明细与核实标记</h2>
+  <p class="muted small">
+    存量按“上班末存量 + 加注量 − 耗油量”逐班续算；下表“现用班末存量”为全部选现用的结果，红色行为越界班次。
+    标记“已核实”的现用班报在任何方案中都<strong>不得更换</strong>。
+  </p>
+  <div class="table-scroll">
+    <table class="data-table shifts-table">
+      <thead>
+        <tr>
+          <th>班次</th><th>时间</th>
+          <th class="num">现用加注 (L)</th><th class="num">现用耗油 (L)</th>
+          <th class="num">现用班末存量 (L)</th>
+          <th class="num alt-head">备选加注 (L)</th><th class="num alt-head">备选耗油 (L)</th>
+          <th>核实 / 操作</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for sv in shift_views %}
+        <tr class="{{ 'row-bad' if sv.violation else '' }} {{ 'row-verified' if sv.verified else '' }}">
+          <td><strong>{{ sv.shift.display_name }}</strong></td>
+          <td class="muted">{{ sv.shift.time_label or '—' }}</td>
+          <td class="num">{{ sv.shift.current.refuel }}</td>
+          <td class="num">{{ sv.shift.current.consume }}</td>
+          <td class="num">
+            <span class="{{ 'stock-bad' if sv.violation else '' }}">{{ sv.baseline_stock_display }}</span>
+            {% if sv.violation %}<div class="row-flag">{{ '低于 0' if sv.violation.kind == 'below_zero' else '超舱容' }}</div>{% endif %}
+          </td>
+          <td class="num alt">{{ sv.shift.alternative.refuel }}</td>
+          <td class="num alt">{{ sv.shift.alternative.consume }}</td>
+          <td class="verify-cell">
+            {% if sv.verified %}
+              <span class="badge badge-verified" title="{{ sv.verification.verified_at|dt }} 核实">✓ 已核实</span>
+              <form action="{{ url_for('verify_shift', case_id=case.id) }}" method="post" class="inline-form">
+                <input type="hidden" name="pos" value="{{ sv.row.pos }}">
+                <input type="hidden" name="action" value="unverify">
+                <button class="btn btn-tiny btn-ghost" type="submit">撤销</button>
+              </form>
+            {% else %}
+              <form action="{{ url_for('verify_shift', case_id=case.id) }}" method="post" class="inline-form">
+                <input type="hidden" name="pos" value="{{ sv.row.pos }}">
+                <input type="hidden" name="action" value="verify">
+                <button class="btn btn-tiny" type="submit">标记已核实</button>
+              </form>
+            {% endif %}
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+
+{# ---------------- 搜索 ---------------- #}
+<section class="card" id="search-result">
+  <h2>③ 最少换班 · 结论相反方案</h2>
+  {% if not baseline.closed %}
+    <p class="notice notice-blocked">现用账不闭合，按规则不作比较与搜索。</p>
+  {% else %}
+  <form action="{{ url_for('search_plans', case_id=case.id) }}" method="post">
+    <button class="btn btn-primary" type="submit">枚举全部 {{ current_search.searched_combinations }} 种选单，查找换班最少的反向闭合账</button>
+    <span class="muted small">
+      已核实 {{ verified|length }} 班将强制使用现用
+      {% if verified %}（{% for p in verified %}第 {{ p + 1 }} 班{% if not loop.last %}、{% endif %}{% endfor %}）{% endif %}
+    </span>
+  </form>
+
+  {% if last_result %}
+    <div class="search-output">
+      <p class="muted small">上次搜索时间：{{ case.last_searched_at|dt }}</p>
+      {% if last_result.found and last_result.plan %}
+        {% set p = last_result.plan %}
+        <div class="verdict verdict-flip">
+          <div class="verdict-title">
+            结论可翻转：至少换 <span class="big-num">{{ p.swap_count }}</span> 张班报
+            {% if last_result.tied_min_plan_count and last_result.tied_min_plan_count > 1 %}
+              <span class="muted small">（同为最少 {{ p.swap_count }} 张的方案有 {{ last_result.tied_min_plan_count }} 套，以下取班次字典序最前者）</span>
+            {% endif %}
+          </div>
+          <div class="verdict-body">
+            <p><strong>所换班次：</strong>
+              {% for no in p.swap_shift_nos %}
+                <span class="swap-chip">第 {{ no }} 班 → 备选</span>
+              {% endfor %}
+            </p>
+            <p><strong>翻转后总耗油：</strong><span class="big-num">{{ p.total_consume_display }}</span> L
+               （限额 {{ case.fuel_limit|liters }} L，结论变为
+               <strong>{{ '耗油超额' if p.conclusion == 'exceeds' else '未超额' }}</strong>）</p>
+            <details>
+              <summary class="small">查看该方案逐班续算存量（闭合轨迹）</summary>
+              <div class="table-scroll">
+                <table class="data-table compact">
+                  <thead><tr><th>班次</th><th>选用</th><th class="num">加注</th><th class="num">耗油</th><th class="num">班末存量 (L)</th></tr></thead>
+                  <tbody>
+                    {% for sv in shift_views %}
+                    {% set use_alt = loop.index0 in p.swaps %}
+                    <tr class="{{ 'row-swapped' if use_alt else '' }}">
+                      <td>{{ sv.shift.display_name }}</td>
+                      <td>{% if use_alt %}<span class="badge badge-alt">备选</span>{% else %}现用{% endif %}</td>
+                      <td class="num">{{ sv.shift.alternative.refuel if use_alt else sv.shift.current.refuel }}</td>
+                      <td class="num">{{ sv.shift.alternative.consume if use_alt else sv.shift.current.consume }}</td>
+                      <td class="num">{{ p.closure.stocks[loop.index0]|liters }}</td>
+                    </tr>
+                    {% endfor %}
+                  </tbody>
+                </table>
+              </div>
+            </details>
+          </div>
+        </div>
+        {% if case.last_plan_id %}
+          {% set lp = plans | selectattr('row.id', 'equalto', case.last_plan_id) | first %}
+          {% if lp and not lp.usability.usable %}
+            <p class="notice notice-stale">
+              注意：该方案保存后，第 {{ lp.usability.conflict_shift_nos|join('、') }} 班的现用班报已被核实，
+              它使用了这些班的备选日志，因此<strong>该旧方案现已不可用</strong>，请以重新搜索结果为准。
+            </p>
+          {% endif %}
+        {% endif %}
+      {% else %}
+        <div class="verdict verdict-none">
+          <div class="verdict-title">找不到结论相反的闭合账</div>
+          <div class="verdict-body">{{ last_result.reason or '在当前核实约束下，没有任何闭合选单能翻转耗油结论。' }}</div>
+        </div>
+      {% endif %}
+    </div>
+  {% endif %}
+  {% endif %}
+</section>
+
+{# ---------------- 旧方案 ---------------- #}
+<section class="card">
+  <h2>④ 已保存方案与核实失效检查（{{ plans|length }}）</h2>
+  <p class="muted small">
+    每次找到的方案都会存入 SQLite。核实新的现用班报后，凡使用了这些班次备选的旧方案立即标记为“已不可用”，不再作为可用方案展示。
+  </p>
+  {% if plans %}
+  <ul class="plan-list">
+    {% for p in plans %}
+      <li class="plan-item {{ 'plan-invalid' if not p.usability.usable else ('plan-optimal' if p.is_current_optimal else 'plan-usable') }}">
+        <div class="plan-head">
+          <span class="plan-title">方案 #{{ p.row.id }} · 换 {{ p.row.swap_count }} 张</span>
+          {% if not p.usability.usable %}
+            <span class="badge badge-stale">已不可用</span>
+          {% elif p.is_current_optimal %}
+            <span class="badge badge-optimal">当前可用 · 仍是最少换班最优解</span>
+          {% else %}
+            <span class="badge badge-usable">当前可用 · 但已不是最少换班最优解</span>
+          {% endif %}
+          <span class="muted small plan-time">{{ p.row.created_at|dt }}</span>
+        </div>
+        <div class="plan-body">
+          <p>
+            <strong>所换班次：</strong>
+            {% for no in p.swap_nos %}
+              <span class="swap-chip {{ 'chip-conflict' if (no - 1) in p.usability.conflicts else '' }}">第 {{ no }} 班</span>
+            {% endfor %}
+          </p>
+          <p>
+            <strong>总耗油：</strong>{{ p.total_consume_display }} L ·
+            <strong>结论：</strong>{{ p.conclusion_zh }}
+          </p>
+          {% if not p.usability.usable %}
+            <p class="stale-reason">
+              失效原因：第 {{ p.usability.conflict_shift_nos|join('、') }} 班现用班报已核实，按规定这些班次不得换用备选，
+              因此本方案不能继续显示为可用。
+            </p>
+          {% endif %}
+        </div>
+      </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+    <p class="muted">尚未保存任何方案。点击上方搜索按钮生成。</p>
+  {% endif %}
+</section>
+
+{% endblock %}

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}港务耗油核查 · 换班翻转分析{% endblock %}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+<header class="topbar">
+  <div class="container topbar-inner">
+    <a class="brand" href="{{ url_for('index') }}">
+      <span class="brand-mark">⚓</span>
+      <span>港务耗油核查</span>
+    </a>
+    <nav class="topnav">
+      <a href="{{ url_for('index') }}">核查列表 / 新建</a>
+      <a href="{{ url_for('download_sample', key='sample') }}">下载示例班报</a>
+      <a href="/api/cases">API</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+  {% with messages = get_flashed_messages(with_categories=true) %}
+    {% if messages %}
+      <div class="flashes">
+        {% for category, message in messages %}
+          <div class="flash flash-{{ category }}" role="status">{{ message }}</div>
+        {% endfor %}
+      </div>
+    {% endif %}
+  {% endwith %}
+  {% block content %}{% endblock %}
+</main>
+
+<footer class="footer">
+  <div class="container">
+    每班整份选择现用或备选日志 · 最多 {{ 14 }} 班 · 本地 SQLite 存储 ·
+    结论口径：总耗油 &gt; 限额为超额，否则为未超额
+  </div>
+</footer>
+</body>
+</html>

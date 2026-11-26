@@ -1,0 +1,22 @@
+services:
+  web:
+    build: .
+    image: port-audit-flask:latest
+    container_name: port-audit-web
+    ports:
+      - "8000:8000"
+      - "5000:8000"
+    environment:
+      AUDIT_DB: /data/audit.db
+      SECRET_KEY: change-me-in-production
+    volumes:
+      - audit-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=3).status==200 else 1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  audit-data:

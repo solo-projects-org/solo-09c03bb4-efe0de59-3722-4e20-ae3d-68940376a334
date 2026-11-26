@@ -5,6 +5,9 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -115,6 +118,12 @@ def init_db(app: Flask | None = None) -> None:
     conn = sqlite3.connect(db_path, timeout=10)
     try:
         conn.execute("PRAGMA busy_timeout = 5000")
+        # WAL：枚举期间连接不再长期持有读锁，其他航次仍可写入；多 worker 下
+        # 写-写仍由 BEGIN IMMEDIATE + busy_timeout 串行化。不改动任何旧记录。
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+        except sqlite3.DatabaseError:
+            pass
         conn.executescript(SCHEMA)
         conn.commit()
     finally:
@@ -264,23 +273,88 @@ def set_verification(case_id: int, pos: int, verified: bool, note: str = "") -> 
 # Plans / search state
 # ---------------------------------------------------------------------------
 
+# 同一航次在本进程内的方案写入串行锁（仅优化，跨进程靠 BEGIN IMMEDIATE）。
+_case_plan_locks: dict[int, threading.Lock] = {}
+_case_plan_locks_guard = threading.Lock()
+
+# 为 True 时，add_plan 只写入、不提交，把提交时机让给外层 search_save 事务，
+# 从而保证“历史方案 + 最近一次搜索结果”在同一个 SQLite 事务里生效。
+_search_save_active: ContextVar[bool] = ContextVar("search_save_active", default=False)
+
+
+def _case_plan_lock(case_id: int) -> threading.Lock:
+    with _case_plan_locks_guard:
+        lock = _case_plan_locks.get(case_id)
+        if lock is None:
+            lock = threading.Lock()
+            _case_plan_locks[case_id] = lock
+        return lock
+
+
+def _begin_immediate(db: sqlite3.Connection) -> bool:
+    """开启（或复用）一个事务，并尽量立即取得 SQLite 写锁。
+
+    返回是否由本次调用新开启事务；若连接上已有未提交事务（Python sqlite3
+    隐式开启或外层 search_save 已开启），则直接复用。
+    """
+    if db.in_transaction:
+        return False
+    db.execute("BEGIN IMMEDIATE")
+    return True
+
+
+def _normalize_swaps(value: Any) -> list[int] | None:
+    try:
+        return sorted(int(x) for x in value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _swaps_from_stored_json(raw: Any) -> list[int] | None:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(value, list):
+        return None
+    return _normalize_swaps(value)
+
 
 def find_plan_by_swaps(case_id: int, swaps: list[int]) -> sqlite3.Row | None:
-    swaps_json = json.dumps(sorted(swaps))
-    return get_db().execute(
-        "SELECT * FROM plans WHERE case_id = ? AND swaps_json = ? ORDER BY id DESC LIMIT 1",
-        (case_id, swaps_json),
+    """找同一航次下同一组换班的已有方案。
+
+    旧库可能存在同组多条记录 —— 一律沿用 id 最大（最后保存）的一条，
+    不改动、不去重旧记录。比较时解析 JSON，兼容旧记录里不同的空格/顺序。
+    """
+    target = _normalize_swaps(swaps)
+    if target is None:
+        return None
+    db = get_db()
+
+    # 应用自身写入的标准格式，先走精确匹配（保留 ORDER BY id DESC 取最后一条）。
+    exact = json.dumps(target)
+    row = db.execute(
+        "SELECT * FROM plans WHERE case_id = ? AND swaps_json = ? "
+        "ORDER BY id DESC LIMIT 1",
+        (case_id, exact),
     ).fetchone()
+    if row is not None:
+        return row
+
+    # 兜底：逐条解析比对，兼容旧库中非标准 JSON 格式（如 "[1,4]" 无空格）。
+    rows = db.execute(
+        "SELECT * FROM plans WHERE case_id = ? ORDER BY id DESC",
+        (case_id,),
+    ).fetchall()
+    for candidate in rows:
+        if _swaps_from_stored_json(candidate["swaps_json"]) == target:
+            return candidate
+    return None
 
 
-def add_plan(case_id: int, result: dict[str, Any]) -> int:
+def _insert_plan_row(db: sqlite3.Connection, case_id: int, result: dict[str, Any]) -> int:
     plan = result["plan"]
     swaps = sorted(plan["swaps"])
-    existing = find_plan_by_swaps(case_id, swaps)
-    if existing is not None:
-        return int(existing["id"])
-
-    db = get_db()
     cur = db.execute(
         """
         INSERT INTO plans (case_id, swaps_json, swap_count, total_consume,
@@ -297,8 +371,82 @@ def add_plan(case_id: int, result: dict[str, Any]) -> int:
             utc_now_iso(),
         ),
     )
-    db.commit()
     return int(cur.lastrowid)
+
+
+def add_plan(case_id: int, result: dict[str, Any]) -> int:
+    """幂等保存方案并返回方案号。
+
+    - 同航次同组换班沿用最后一条已有方案（旧库重复记录也取最大 id）；
+    - BEGIN IMMEDIATE + 锁内复查，保证两个并发请求（含 gunicorn 多 worker）
+      同时发现新方案时也只插入一条、拿到同一个方案号；
+    - 独立调用时自行提交；处于 search_save 事务内时只写入，由外层统一提交。
+    """
+    plan = result["plan"]
+    swaps = sorted(plan["swaps"])
+    db = get_db()
+
+    with _case_plan_lock(case_id):
+        began = False
+        try:
+            began = _begin_immediate(db)
+            existing = find_plan_by_swaps(case_id, swaps)
+            if existing is not None:
+                plan_id = int(existing["id"])
+            else:
+                try:
+                    plan_id = _insert_plan_row(db, case_id, result)
+                except sqlite3.IntegrityError:
+                    # 兜底：极端竞争下若存在唯一约束，复查并沿用已有记录。
+                    existing = find_plan_by_swaps(case_id, swaps)
+                    if existing is None:
+                        raise
+                    plan_id = int(existing["id"])
+
+            if began and not _search_save_active.get():
+                db.commit()
+            return plan_id
+        except BaseException:
+            if began:
+                try:
+                    db.rollback()
+                except sqlite3.Error:
+                    pass
+            raise
+
+
+@contextmanager
+def search_save(case_id: int):
+    """把“新增/沿用方案 + 更新最近一次搜索”包成一个原子事务。
+
+    枚举在进入上下文之前完成，因此枚举期间不持有任何写锁，其他航次照常保存。
+    正常路径下 save_search_state 会提交；若它被替换/未提交，退出时兜底提交；
+    任一步骤报错则回滚，本次请求插入的方案不会残留。
+    """
+    token = _search_save_active.set(True)
+    try:
+        yield
+    except BaseException:
+        db = get_db()
+        try:
+            if db.in_transaction:
+                db.rollback()
+        except sqlite3.Error:
+            pass
+        raise
+    else:
+        db = get_db()
+        try:
+            if db.in_transaction:
+                db.commit()
+        except BaseException:
+            try:
+                db.rollback()
+            except sqlite3.Error:
+                pass
+            raise
+    finally:
+        _search_save_active.reset(token)
 
 
 def list_plans(case_id: int) -> list[sqlite3.Row]:
@@ -326,3 +474,16 @@ def save_search_state(case_id: int, result: dict[str, Any], plan_id: int | None)
         ),
     )
     db.commit()
+
+
+def save_search_result(case_id: int, result: dict[str, Any]) -> int | None:
+    """搜索成功后的统一落库入口：方案幂等入库，最近搜索状态同事务更新。
+
+    返回方案号；未找到方案时返回 None。网页路由与 JSON API 共用此入口，
+    以保证两边行为完全一致。
+    """
+    with search_save(case_id):
+        plan_id = add_plan(case_id, result) if result.get("found") else None
+        # 经模块全局名调用，便于测试 / 调用方替换 save_search_state。
+        save_search_state(case_id, result, plan_id)
+        return plan_id

@@ -339,10 +339,8 @@ def register_routes(app: Flask) -> None:
             params["fuel_limit"],
             verified,
         )
-        plan_id = None
-        if result.get("found"):
-            plan_id = storage.add_plan(case_id, result)
-        storage.save_search_state(case_id, result, plan_id)
+        # 方案幂等入库 + 最近搜索状态同事务更新；并发同组方案沿用同一方案号。
+        plan_id = storage.save_search_result(case_id, result)
 
         if result.get("found"):
             nos = "、".join(f"第 {n} 班" for n in result["plan"]["swap_shift_nos"])
@@ -482,10 +480,8 @@ def register_routes(app: Flask) -> None:
             params["fuel_limit"],
             verified,
         )
-        plan_id = None
-        if result.get("found"):
-            plan_id = storage.add_plan(case_id, result)
-        storage.save_search_state(case_id, result, plan_id)
+        # 与网页路由共用同一原子入口，保证并发去重与落库原子性一致。
+        plan_id = storage.save_search_result(case_id, result)
         return jsonify({"ok": True, "plan_id": plan_id, "result": result})
 
     @app.post("/api/analyze")

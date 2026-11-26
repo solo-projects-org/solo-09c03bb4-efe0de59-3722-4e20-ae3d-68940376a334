@@ -217,3 +217,32 @@ SQLite 表：
 4. CSV 没有官方固定 schema，解析器按题目语义做了常见中英文/长表/位置兜底；若审计方实际模板表头非常特殊，可能需要在 `app/core.py` 的别名表中增补列名。
 5. 搜索为精确暴力枚举（14 班内瞬时完成）；若将来放宽班数上限，需要改为带约束的动态规划/搜索算法。
 6. 核实“撤销”会保留 `verifications` 行并写 `revoked_at`，页面只展示当前有效核实状态；暂无独立的审计时间线页面（数据已留存，可直接查库）。
+
+---
+
+## 九、并发去重与原子保存修复复核
+
+针对“两个窗口同时搜索同一航次会写出两条相同换班方案”“保存第二步报错时多出孤儿方案、最近搜索未更新”的修复（仅改 `app/storage.py`、`app/routes.py`，枚举规则与 `core.plan_usability` 失效判断未动）：
+
+- 网页 `POST /cases/<id>/search` 与 `POST /api/cases/<id>/search` 统一走 `storage.save_search_result()`：
+  `BEGIN IMMEDIATE` 取 SQLite 写锁 → 锁内按航次 + 换班集合复查（`ORDER BY id DESC LIMIT 1`）→ 无则插入 →
+  同事务更新 `cases.last_*` → 一起提交；任一步失败整体回滚，不留下本次方案。
+- 并发保证跨进程：gunicorn 为 2 worker，进程内另有按 `case_id` 的 `threading.Lock` 减少竞争，
+  真正的串行化由 `BEGIN IMMEDIATE` + `busy_timeout=5000` 完成；第二个请求拿锁后复查并沿用第一条方案的编号，
+  因此 API 成功响应里的 `plan_id` 相同、`plans` 表只有一行。
+- 旧库不迁移、不去重、不改自增编号；同组已有多条时沿用 `id` 最大的一条。
+  `find_plan_by_swaps` 额外解析 `swaps_json` 比对，兼容旧记录的 JSON 空格/顺序差异。
+- 枚举在事务之外完成，期间不持写锁；并开启 WAL，避免读连接阻塞其他航次保存。
+- 实测（Python 3.11.2 / Flask 3.1.3 / gunicorn 27.0.1）：
+  - 原有 `tests/` **25 passed**；另写临时并发用例：16 线程同时首搜 → 1 行方案、16 个响应同一 `plan_id`；
+    6 线程并发网页搜索 → 全部 302 且仅 1 行；直接 8 线程调 `add_plan` 同样 1 行；
+  - monkeypatch `save_search_state` 抛错（TESTING 抛出或非 TESTING 返回 500）后，方案数为 0、
+    `last_plan_id/last_searched_at` 保持原状；已有历史方案时第二次保存失败不会改动旧 `last_plan_id`；
+  - gunicorn 2 worker 真进程 + 故意放慢方案查询 0.25 s 放大竞争：修复版 12 个并行请求 `plan_id` 全为 1、仅 1 行；
+    同法跑修复前基线可稳定复现 `plan_id ∈ {1,2}`、2 行重复方案；
+  - A 航次停在枚举中时，B 航次搜索保存约 0.01 s 成功；
+  - 真实 gunicorn + curl 走查内置 sample：闭合/1,780 L、网页搜索“第 3 班”、核实第 3 班后出 #2 `[1,4]`、
+    旧 #1 “已不可用”、再核实第 1 班后 `found=false`，均与旧行为一致。
+- 仍未能在本沙箱执行 `docker compose up --build`（无 docker/podman 二进制、无 socket、`CapEff=0`）；
+  已用镜像同款命令 `gunicorn --bind 0.0.0.0:8000 --workers 2 --timeout 60 wsgi:app` 完成等效实测，
+  `docker-compose.yml` 通过 YAML 解析校验。
